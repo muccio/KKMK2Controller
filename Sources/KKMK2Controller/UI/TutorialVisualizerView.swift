@@ -1,23 +1,44 @@
 import SwiftUI
+import AppKit
 
 /// Synchronized Grand Staff (Spartito) + Piano Roll visualizer for Tutorial Mode.
-/// Highlights current step notes (Bright Green / White if matched) and next step notes (Cyan),
-/// renders a continuous playhead across both views, auto-scrolls with playback/steps,
-/// and supports clicking/scrubbing anywhere to manually jump to any position.
+/// - Practice Mode: highlights current step (Bright Green / White if matched) and next step (Cyan),
+///   auto-scrolls smoothly with played notes & playback, click/drag anywhere to seek.
+/// - Edit Mode: click notes on Piano Roll or Spartito to select (Shift/Cmd multi-select),
+///   drag note body to move time & pitch, drag right edge to resize duration,
+///   Option-click to disable/enable, double-click empty Piano Roll to add a new note.
 public struct TutorialVisualizerView: View {
     @ObservedObject public var engine: TutorialEngine
 
     private let gutterWidth: CGFloat = 56
     private let staffHeight: CGFloat = 152
     private let rulerHeight: CGFloat = 18
-    private let pianoRollHeight: CGFloat = 132
+    private let pianoRollHeight: CGFloat = 136
     private let pixelsPerSecond: CGFloat = 155
     private let leftPad: CGFloat = 34
     private let rightPad: CGFloat = 240
     private let scrollBucketWidth: CGFloat = 24
 
+    private enum PianoRollDragKind {
+        case move
+        case resize
+        case none
+    }
+
+    private struct PianoRollDragSession {
+        let kind: PianoRollDragKind
+        let startLocation: CGPoint
+        let snapshots: [Int: SMFNote]
+        let lockedPitchRange: ClosedRange<Int>
+        var didRecordUndo: Bool
+        var didMove: Bool
+    }
+
     @State private var isUserScrubbing: Bool = false
     @State private var lastScrolledBucket: Int = -1
+    @State private var dragSession: PianoRollDragSession? = nil
+    @State private var lastEmptyClickTime: CFAbsoluteTime = 0
+    @State private var lastEmptyClickLocation: CGPoint = .zero
 
     public init(engine: TutorialEngine) {
         self.engine = engine
@@ -36,7 +57,10 @@ public struct TutorialVisualizerView: View {
         .clipShape(RoundedRectangle(cornerRadius: 8))
         .overlay(
             RoundedRectangle(cornerRadius: 8)
-                .stroke(Color.white.opacity(0.10), lineWidth: 1)
+                .stroke(
+                    engine.isEditMode ? Color.orange.opacity(0.75) : Color.white.opacity(0.10),
+                    lineWidth: engine.isEditMode ? 1.8 : 1.0
+                )
         )
     }
 
@@ -80,7 +104,7 @@ public struct TutorialVisualizerView: View {
     // MARK: - Synchronized Grand Staff + Piano Roll
 
     private var visualizerBody: some View {
-        let pitchRange = computePitchRange()
+        let pitchRange = dragSession?.lockedPitchRange ?? computePitchRange()
         let measureMs = max(500.0, engine.song?.measureDurationMs ?? 2000.0)
         let beatMs = max(125.0, engine.song?.defaultQuarterNoteMs ?? 500.0)
 
@@ -101,11 +125,11 @@ public struct TutorialVisualizerView: View {
                         .fill(Color.white.opacity(0.12))
                         .frame(height: 1)
 
-                    Text("BAR")
+                    Text(engine.isEditMode ? "EDIT" : "BAR")
                         .font(.system(size: 8, weight: .bold, design: .monospaced))
-                        .foregroundColor(.secondary)
+                        .foregroundColor(engine.isEditMode ? .orange : .secondary)
                         .frame(width: gutterWidth, height: rulerHeight)
-                        .background(Color(white: 0.10))
+                        .background(engine.isEditMode ? Color.orange.opacity(0.14) : Color(white: 0.10))
 
                     Rectangle()
                         .fill(Color.white.opacity(0.12))
@@ -121,7 +145,7 @@ public struct TutorialVisualizerView: View {
                         .frame(width: 1)
                 }
 
-                // Shared Horizontal ScrollView (Spartito + Bar Ruler + Piano Roll strictly locked on X)
+                // Shared Horizontal ScrollView (Spartito + Bar Ruler + Piano Roll locked on X)
                 ScrollViewReader { proxy in
                     ScrollView(.horizontal, showsIndicators: true) {
                         ZStack(alignment: .topLeading) {
@@ -132,23 +156,53 @@ public struct TutorialVisualizerView: View {
                                     measureMs: measureMs
                                 )
                                 .frame(width: timelineWidth, height: staffHeight)
+                                .contentShape(Rectangle())
+                                .gesture(
+                                    DragGesture(minimumDistance: 0, coordinateSpace: .local)
+                                        .onChanged { value in
+                                            if engine.isEditMode {
+                                                // Selection happens on release/start cleanly without spamming
+                                            } else {
+                                                isUserScrubbing = true
+                                                engine.seek(toTimeMs: timeMsForX(value.location.x))
+                                            }
+                                        }
+                                        .onEnded { value in
+                                            if engine.isEditMode {
+                                                handleStaffClickInEditMode(at: value.location)
+                                            } else {
+                                                isUserScrubbing = false
+                                            }
+                                        }
+                                )
 
                                 Rectangle()
                                     .fill(Color.white.opacity(0.12))
                                     .frame(width: timelineWidth, height: 1)
 
-                                // 2. Measure Ruler
+                                // 2. Measure Ruler (always seekable even in Edit Mode!)
                                 measureRulerCanvas(
                                     width: timelineWidth,
                                     measureMs: measureMs
                                 )
                                 .frame(width: timelineWidth, height: rulerHeight)
+                                .contentShape(Rectangle())
+                                .gesture(
+                                    DragGesture(minimumDistance: 0, coordinateSpace: .local)
+                                        .onChanged { value in
+                                            isUserScrubbing = true
+                                            engine.seek(toTimeMs: timeMsForX(value.location.x))
+                                        }
+                                        .onEnded { _ in
+                                            isUserScrubbing = false
+                                        }
+                                )
 
                                 Rectangle()
                                     .fill(Color.white.opacity(0.12))
                                     .frame(width: timelineWidth, height: 1)
 
-                                // 3. Piano Roll
+                                // 3. Piano Roll (Direct Drag-Move, Right-Edge Resize, Option-Disable, Double-Click Add)
                                 pianoRollCanvas(
                                     width: timelineWidth,
                                     pitchRange: pitchRange,
@@ -156,9 +210,28 @@ public struct TutorialVisualizerView: View {
                                     measureMs: measureMs
                                 )
                                 .frame(width: timelineWidth, height: pianoRollHeight)
+                                .contentShape(Rectangle())
+                                .gesture(
+                                    DragGesture(minimumDistance: 0, coordinateSpace: .local)
+                                        .onChanged { value in
+                                            if engine.isEditMode {
+                                                handlePianoRollEditDragChanged(value, pitchRange: pitchRange)
+                                            } else {
+                                                isUserScrubbing = true
+                                                engine.seek(toTimeMs: timeMsForX(value.location.x))
+                                            }
+                                        }
+                                        .onEnded { value in
+                                            if engine.isEditMode {
+                                                handlePianoRollEditDragEnded(value, pitchRange: pitchRange)
+                                            } else {
+                                                isUserScrubbing = false
+                                            }
+                                        }
+                                )
                             }
 
-                            // 4. Layout-based horizontal scroll buckets (HStack gives real layout frames for ScrollViewReader!)
+                            // 4. Layout-based horizontal scroll buckets (HStack gives true layout frames for ScrollViewReader!)
                             let bucketCount = max(1, Int(ceil(timelineWidth / scrollBucketWidth)))
                             HStack(spacing: 0) {
                                 ForEach(0..<bucketCount, id: \.self) { bucket in
@@ -174,23 +247,13 @@ public struct TutorialVisualizerView: View {
                             playheadOverlay(totalHeight: staffHeight + rulerHeight + pianoRollHeight + 2)
                         }
                         .frame(width: timelineWidth, height: staffHeight + rulerHeight + pianoRollHeight + 2, alignment: .topLeading)
-                        .contentShape(Rectangle())
-                        .gesture(
-                            DragGesture(minimumDistance: 0, coordinateSpace: .local)
-                                .onChanged { value in
-                                    isUserScrubbing = true
-                                    let clickedMs = timeMsForX(value.location.x)
-                                    engine.seek(toTimeMs: clickedMs)
-                                }
-                                .onEnded { _ in
-                                    isUserScrubbing = false
-                                }
-                        )
                     }
                     .onChange(of: engine.currentStepIndex) { _ in
+                        guard !engine.isEditMode else { return }
                         scrollToPlayhead(proxy: proxy, animated: true)
                     }
                     .onChange(of: engine.playheadMs) { _ in
+                        guard !engine.isEditMode else { return }
                         scrollToPlayhead(proxy: proxy, animated: !engine.isPlaying)
                     }
                     .onChange(of: engine.loadedFileName) { _ in
@@ -198,6 +261,183 @@ public struct TutorialVisualizerView: View {
                         scrollToPlayhead(proxy: proxy, animated: false)
                     }
                 }
+            }
+        }
+    }
+
+    // MARK: - Edit Mode Hit-Testing & Direct Manipulation
+
+    private func handleStaffClickInEditMode(at location: CGPoint) {
+        let octaveOffset = engine.transposeOctaves
+        var bestID: Int? = nil
+        var bestDist: CGFloat = 15.0
+
+        for smfNote in engine.trackNotes {
+            guard let midiNote = smfNote.transposed(octaveOffset: octaveOffset) else { continue }
+            let nx = xForTimeMs(smfNote.startMs)
+            let (ny, _, _) = staffY(for: midiNote)
+            let d = hypot(location.x - nx, location.y - ny)
+            if d < bestDist {
+                bestDist = d
+                bestID = smfNote.id
+            }
+        }
+
+        let mods = NSEvent.modifierFlags
+        if let hitID = bestID {
+            if mods.contains(.option) {
+                engine.toggleDisableNote(id: hitID)
+            } else {
+                let additive = mods.contains(.shift) || mods.contains(.command)
+                engine.selectNote(hitID, additive: additive)
+            }
+        } else {
+            engine.clearSelection()
+        }
+    }
+
+    private func hitTestPianoRollNote(
+        at point: CGPoint,
+        pitchRange: ClosedRange<Int>
+    ) -> (note: SMFNote, isRightEdge: Bool)? {
+        let pitchCount = max(1, pitchRange.upperBound - pitchRange.lowerBound + 1)
+        let rowH = pianoRollHeight / CGFloat(pitchCount)
+        let octaveOffset = engine.transposeOctaves
+
+        // Iterate reversed so topmost rendered notes win on overlap
+        for smfNote in engine.trackNotes.reversed() {
+            guard let midiNote = smfNote.transposed(octaveOffset: octaveOffset) else { continue }
+            let pitch = Int(midiNote)
+            guard pitchRange.contains(pitch) else { continue }
+
+            let rowFromTop = pitchRange.upperBound - pitch
+            let x = xForTimeMs(smfNote.startMs)
+            let barW = max(12.0, CGFloat(smfNote.durationMs / 1000.0) * pixelsPerSecond - 2.0)
+            let y = CGFloat(rowFromTop) * rowH
+            let hitRect = CGRect(x: x - 2, y: y - 2, width: barW + 4, height: rowH + 4)
+
+            if hitRect.contains(point) {
+                let resizeZone = min(10.0, max(5.0, barW * 0.28))
+                let isRightEdge = point.x >= (x + barW - resizeZone)
+                return (smfNote, isRightEdge)
+            }
+        }
+        return nil
+    }
+
+    private func handlePianoRollEditDragChanged(_ value: DragGesture.Value, pitchRange: ClosedRange<Int>) {
+        if dragSession == nil {
+            let mods = NSEvent.modifierFlags
+            if let hit = hitTestPianoRollNote(at: value.startLocation, pitchRange: pitchRange) {
+                if mods.contains(.option) {
+                    engine.toggleDisableNote(id: hit.note.id)
+                    dragSession = PianoRollDragSession(
+                        kind: .none,
+                        startLocation: value.startLocation,
+                        snapshots: [:],
+                        lockedPitchRange: pitchRange,
+                        didRecordUndo: false,
+                        didMove: false
+                    )
+                    return
+                }
+
+                let additive = mods.contains(.shift) || mods.contains(.command)
+                if additive {
+                    engine.selectNote(hit.note.id, additive: true)
+                } else if !engine.selectedNoteIDs.contains(hit.note.id) {
+                    engine.selectNote(hit.note.id, additive: false)
+                }
+
+                // Capture initial state of all selected notes for clean relative drag/resize
+                var snaps: [Int: SMFNote] = [:]
+                for n in engine.selectedNotes {
+                    snaps[n.id] = n
+                }
+
+                dragSession = PianoRollDragSession(
+                    kind: hit.isRightEdge ? .resize : .move,
+                    startLocation: value.startLocation,
+                    snapshots: snaps,
+                    lockedPitchRange: pitchRange,
+                    didRecordUndo: false,
+                    didMove: false
+                )
+            } else {
+                engine.clearSelection()
+                dragSession = PianoRollDragSession(
+                    kind: .none,
+                    startLocation: value.startLocation,
+                    snapshots: [:],
+                    lockedPitchRange: pitchRange,
+                    didRecordUndo: false,
+                    didMove: false
+                )
+            }
+            return
+        }
+
+        guard var session = dragSession, session.kind != .none, !session.snapshots.isEmpty else { return }
+
+        let dx = value.location.x - session.startLocation.x
+        let dy = value.location.y - session.startLocation.y
+        if !session.didMove && hypot(dx, dy) < 3.0 {
+            return
+        }
+
+        if !session.didRecordUndo {
+            engine.beginInteractiveEdit()
+            session.didRecordUndo = true
+        }
+        session.didMove = true
+        dragSession = session
+
+        let lockedRange = session.lockedPitchRange
+        let pitchCount = max(1, lockedRange.upperBound - lockedRange.lowerBound + 1)
+        let rowH = pianoRollHeight / CGFloat(pitchCount)
+        let deltaMs = Double(dx / pixelsPerSecond) * 1000.0
+
+        switch session.kind {
+        case .move:
+            let deltaPitch = Int(((-dy) / rowH).rounded())
+            engine.applyLiveEdit(
+                snapshots: session.snapshots,
+                deltaPitch: deltaPitch,
+                deltaStartMs: deltaMs,
+                deltaDurationMs: 0
+            )
+        case .resize:
+            engine.applyLiveEdit(
+                snapshots: session.snapshots,
+                deltaPitch: 0,
+                deltaStartMs: 0,
+                deltaDurationMs: deltaMs
+            )
+        case .none:
+            break
+        }
+    }
+
+    private func handlePianoRollEditDragEnded(_ value: DragGesture.Value, pitchRange: ClosedRange<Int>) {
+        let endedSession = dragSession
+        dragSession = nil
+
+        // Detect double-click on empty space in Piano Roll to insert a new note!
+        if let s = endedSession, s.kind == .none && !s.didMove {
+            let now = CFAbsoluteTimeGetCurrent()
+            let dist = hypot(value.location.x - lastEmptyClickLocation.x, value.location.y - lastEmptyClickLocation.y)
+            if (now - lastEmptyClickTime) < 0.35 && dist < 12.0 {
+                lastEmptyClickTime = 0
+                let pitchCount = max(1, pitchRange.upperBound - pitchRange.lowerBound + 1)
+                let rowH = pianoRollHeight / CGFloat(pitchCount)
+                let rowIdx = max(0, min(pitchCount - 1, Int(value.location.y / rowH)))
+                let displayedPitch = pitchRange.upperBound - rowIdx
+                let rawPitch = max(21, min(108, displayedPitch - (engine.transposeOctaves * 12)))
+                let startMs = timeMsForX(value.location.x)
+                engine.addNote(pitch: UInt8(rawPitch), startMs: startMs)
+            } else {
+                lastEmptyClickTime = now
+                lastEmptyClickLocation = value.location
             }
         }
     }
@@ -240,7 +480,6 @@ public struct TutorialVisualizerView: View {
         }
         var minP = max(21, lo - 3)
         var maxP = min(108, hi + 3)
-        // Ensure comfortable vertical span of at least 18 semitones
         if maxP - minP < 18 {
             let deficit = 18 - (maxP - minP)
             minP = max(21, minP - deficit / 2)
@@ -264,11 +503,9 @@ public struct TutorialVisualizerView: View {
     private func staffY(for midiNote: UInt8) -> (y: CGFloat, isTreble: Bool, diatonic: Int) {
         let d = diatonicStep(for: midiNote)
         if midiNote >= 60 {
-            // Treble clef: E4 (d=30) sits on bottom line y=66
             let rawY = 66.0 - CGFloat(d - 30) * 4.0
             return (min(max(10.0, rawY), staffHeight - 10.0), true, d)
         } else {
-            // Bass clef: A3 (d=26) sits on top line y=92
             let rawY = 92.0 + CGFloat(26 - d) * 4.0
             return (min(max(10.0, rawY), staffHeight - 10.0), false, d)
         }
@@ -278,7 +515,6 @@ public struct TutorialVisualizerView: View {
 
     private var grandStaffGutter: some View {
         Canvas { ctx, size in
-            // Staff lines extending seamlessly into the gutter
             let lineColor = Color.white.opacity(0.24)
             for y in Self.trebleLineYs + Self.bassLineYs {
                 var p = Path()
@@ -287,13 +523,11 @@ public struct TutorialVisualizerView: View {
                 ctx.stroke(p, with: .color(lineColor), lineWidth: 1)
             }
 
-            // Grand staff vertical connector bar
             var brace = Path()
             brace.move(to: CGPoint(x: 10, y: Self.trebleLineYs.first!))
             brace.addLine(to: CGPoint(x: 10, y: Self.bassLineYs.last!))
             ctx.stroke(brace, with: .color(Color.white.opacity(0.65)), lineWidth: 2.2)
 
-            // Treble & Bass Clef glyphs
             let trebleGlyph = Text("𝄞")
                 .font(.system(size: 40))
                 .foregroundColor(.white.opacity(0.88))
@@ -304,7 +538,6 @@ public struct TutorialVisualizerView: View {
                 .foregroundColor(.white.opacity(0.85))
             ctx.draw(bassGlyph, at: CGPoint(x: 30, y: 106), anchor: .center)
 
-            // Compact section label
             let label = Text("SPARTITO")
                 .font(.system(size: 7, weight: .bold, design: .monospaced))
                 .foregroundColor(.white.opacity(0.45))
@@ -329,7 +562,6 @@ public struct TutorialVisualizerView: View {
                     with: .color(isBlack ? Color(white: 0.08) : Color(white: 0.16))
                 )
 
-                // Right mini piano key cap
                 let capRect = CGRect(
                     x: size.width - (isBlack ? 10 : 14),
                     y: y + 0.5,
@@ -348,7 +580,6 @@ public struct TutorialVisualizerView: View {
                     ctx.draw(lbl, at: CGPoint(x: 5, y: y + rowH * 0.5), anchor: .leading)
                 }
 
-                // Subtle separator below C rows
                 if pc == .c {
                     var sep = Path()
                     sep.move(to: CGPoint(x: 0, y: y + rowH))
@@ -370,18 +601,20 @@ public struct TutorialVisualizerView: View {
         let steps = engine.steps
         let notes = engine.trackNotes
         let stepMap = engine.noteToStepIndex
+        let editMode = engine.isEditMode
+        let selectedIDs = engine.selectedNoteIDs
 
         return Canvas { ctx, size in
             // Subtle background tint for Current Step & Next Step columns
             if !completed, currentIdx < steps.count {
                 let curX = xForTimeMs(steps[currentIdx].timestampMs)
                 let band = CGRect(x: curX - 14, y: 0, width: 28, height: size.height)
-                ctx.fill(Path(band), with: .color(Color.green.opacity(0.11)))
+                ctx.fill(Path(band), with: .color(Color.green.opacity(editMode ? 0.06 : 0.11)))
 
                 if showPreview && currentIdx + 1 < steps.count {
                     let nextX = xForTimeMs(steps[currentIdx + 1].timestampMs)
                     let nextBand = CGRect(x: nextX - 12, y: 0, width: 24, height: size.height)
-                    ctx.fill(Path(nextBand), with: .color(Color.cyan.opacity(0.08)))
+                    ctx.fill(Path(nextBand), with: .color(Color.cyan.opacity(editMode ? 0.04 : 0.08)))
                 }
             }
 
@@ -408,20 +641,28 @@ public struct TutorialVisualizerView: View {
                 barMs += measureMs
             }
 
-            // Render every notehead, ledger line, accidental, and stem
+            // Render every notehead, ledger line, accidental, stem, and disabled/selected states
             for smfNote in notes {
+                if smfNote.isDisabled && !editMode {
+                    continue
+                }
                 guard let midiNote = smfNote.transposed(octaveOffset: octaveOffset) else { continue }
                 let x = xForTimeMs(smfNote.startMs)
                 let (y, isTreble, d) = staffY(for: midiNote)
                 let stepIdx = stepMap[smfNote.id] ?? -1
 
-                let isCurrent = !completed && (stepIdx == currentIdx)
-                let isNext = !completed && showPreview && (stepIdx == currentIdx + 1)
-                let isPast = completed || (stepIdx >= 0 && stepIdx < currentIdx)
+                let isSelected = editMode && selectedIDs.contains(smfNote.id)
+                let isCurrent = !smfNote.isDisabled && !completed && (stepIdx == currentIdx)
+                let isNext = !smfNote.isDisabled && !completed && showPreview && (stepIdx == currentIdx + 1)
+                let isPast = !smfNote.isDisabled && (completed || (stepIdx >= 0 && stepIdx < currentIdx))
                 let isMatched = isCurrent && matched.contains(midiNote)
 
                 let noteColor: Color
-                if isMatched {
+                if isSelected {
+                    noteColor = Color(red: 1.0, green: 0.68, blue: 0.08)
+                } else if smfNote.isDisabled {
+                    noteColor = Color.red.opacity(0.35)
+                } else if isMatched {
                     noteColor = .white
                 } else if isCurrent {
                     noteColor = Color(red: 0.14, green: 0.94, blue: 0.36)
@@ -433,18 +674,21 @@ public struct TutorialVisualizerView: View {
                     noteColor = Color.white.opacity(0.88)
                 }
 
-                // Glow halo behind Current or Next notes
-                if isCurrent || isNext {
-                    let haloRadius: CGFloat = isCurrent ? 11.5 : 9.0
+                // Glow halo behind Selected, Current, or Next notes
+                if isSelected || isCurrent || isNext {
+                    let haloRadius: CGFloat = isSelected ? 12.5 : (isCurrent ? 11.5 : 9.0)
                     let haloRect = CGRect(x: x - haloRadius, y: y - haloRadius, width: haloRadius * 2, height: haloRadius * 2)
                     ctx.fill(
                         Path(ellipseIn: haloRect),
-                        with: .color(noteColor.opacity(isCurrent ? 0.30 : 0.22))
+                        with: .color(noteColor.opacity(isSelected ? 0.38 : (isCurrent ? 0.30 : 0.22)))
                     )
+                    if isSelected {
+                        ctx.stroke(Path(ellipseIn: haloRect), with: .color(.white.opacity(0.85)), lineWidth: 1.2)
+                    }
                 }
 
-                // Ledger lines (Middle C4, above Treble F5, below Bass G2)
-                let ledgerColor = (isCurrent || isNext) ? noteColor.opacity(0.75) : Color.white.opacity(0.45)
+                // Ledger lines
+                let ledgerColor = (isSelected || isCurrent || isNext) ? noteColor.opacity(0.75) : Color.white.opacity(smfNote.isDisabled ? 0.20 : 0.45)
                 if isTreble {
                     if d <= 28 {
                         for ld in stride(from: 28, through: d, by: -2) {
@@ -475,7 +719,7 @@ public struct TutorialVisualizerView: View {
                     }
                 }
 
-                // Sharp accidental for black keys
+                // Sharp accidental
                 if NoteName.pitchClass(of: midiNote).isBlackKey {
                     let sharp = Text("♯")
                         .font(.system(size: 11, weight: .bold))
@@ -483,7 +727,7 @@ public struct TutorialVisualizerView: View {
                     ctx.draw(sharp, at: CGPoint(x: x - 9.5, y: y - 0.5), anchor: .center)
                 }
 
-                // Notehead (tilted oval; hollow for half/whole notes >= 1.75 beats)
+                // Notehead
                 let isWhole = smfNote.durationBeats >= 3.5
                 let isHollow = smfNote.durationBeats >= 1.75
                 let headRect = CGRect(x: -5.0, y: -3.5, width: 10.0, height: 7.0)
@@ -491,14 +735,22 @@ public struct TutorialVisualizerView: View {
                     .rotated(by: -0.26)
                 let headPath = Path(ellipseIn: headRect).applying(headTransform)
 
-                if isHollow {
+                if isHollow || smfNote.isDisabled {
                     ctx.fill(headPath, with: .color(Color(white: 0.08)))
                     ctx.stroke(headPath, with: .color(noteColor), lineWidth: 1.8)
                 } else {
                     ctx.fill(headPath, with: .color(noteColor))
                 }
 
-                // Stem (omitted for whole notes)
+                // Disabled strike-through cross
+                if smfNote.isDisabled {
+                    var cross = Path()
+                    cross.move(to: CGPoint(x: x - 6, y: y - 5))
+                    cross.addLine(to: CGPoint(x: x + 6, y: y + 5))
+                    ctx.stroke(cross, with: .color(Color.red.opacity(0.85)), lineWidth: 1.4)
+                }
+
+                // Stem
                 if !isWhole {
                     let stemUp = isTreble ? (d < 34) : (d < 22)
                     let stemLen: CGFloat = 23
@@ -509,7 +761,6 @@ public struct TutorialVisualizerView: View {
                     stem.addLine(to: CGPoint(x: stemX, y: stemEndY))
                     ctx.stroke(stem, with: .color(noteColor.opacity(0.9)), lineWidth: 1.3)
 
-                    // Eighth-note flag for short notes (<= 0.65 beats)
                     if smfNote.durationBeats <= 0.65 {
                         var flag = Path()
                         flag.move(to: CGPoint(x: stemX, y: stemEndY))
@@ -575,6 +826,8 @@ public struct TutorialVisualizerView: View {
         let steps = engine.steps
         let notes = engine.trackNotes
         let stepMap = engine.noteToStepIndex
+        let editMode = engine.isEditMode
+        let selectedIDs = engine.selectedNoteIDs
 
         return Canvas { ctx, size in
             let pitchCount = max(1, pitchRange.upperBound - pitchRange.lowerBound + 1)
@@ -622,19 +875,22 @@ public struct TutorialVisualizerView: View {
                 let curX = xForTimeMs(steps[currentIdx].timestampMs)
                 ctx.fill(
                     Path(CGRect(x: curX - 10, y: 0, width: 20, height: size.height)),
-                    with: .color(Color.green.opacity(0.08))
+                    with: .color(Color.green.opacity(editMode ? 0.05 : 0.08))
                 )
                 if showPreview && currentIdx + 1 < steps.count {
                     let nextX = xForTimeMs(steps[currentIdx + 1].timestampMs)
                     ctx.fill(
                         Path(CGRect(x: nextX - 9, y: 0, width: 18, height: size.height)),
-                        with: .color(Color.cyan.opacity(0.06))
+                        with: .color(Color.cyan.opacity(editMode ? 0.03 : 0.06))
                     )
                 }
             }
 
             // Draw note bars
             for smfNote in notes {
+                if smfNote.isDisabled && !editMode {
+                    continue
+                }
                 guard let midiNote = smfNote.transposed(octaveOffset: octaveOffset) else { continue }
                 let pitch = Int(midiNote)
                 guard pitchRange.contains(pitch) else { continue }
@@ -649,14 +905,24 @@ public struct TutorialVisualizerView: View {
                 let barPath = Path(roundedRect: barRect, cornerRadius: corner)
 
                 let stepIdx = stepMap[smfNote.id] ?? -1
-                let isCurrent = !completed && (stepIdx == currentIdx)
-                let isNext = !completed && showPreview && (stepIdx == currentIdx + 1)
-                let isPast = completed || (stepIdx >= 0 && stepIdx < currentIdx)
+                let isSelected = editMode && selectedIDs.contains(smfNote.id)
+                let isCurrent = !smfNote.isDisabled && !completed && (stepIdx == currentIdx)
+                let isNext = !smfNote.isDisabled && !completed && showPreview && (stepIdx == currentIdx + 1)
+                let isPast = !smfNote.isDisabled && (completed || (stepIdx >= 0 && stepIdx < currentIdx))
                 let isMatched = isCurrent && matched.contains(midiNote)
 
                 let fillColor: Color
                 let strokeColor: Color
-                if isMatched {
+                if isSelected && smfNote.isDisabled {
+                    fillColor = Color.red.opacity(0.35)
+                    strokeColor = Color.orange
+                } else if isSelected {
+                    fillColor = Color(red: 1.0, green: 0.68, blue: 0.08)
+                    strokeColor = .white
+                } else if smfNote.isDisabled {
+                    fillColor = Color.red.opacity(0.16)
+                    strokeColor = Color.red.opacity(0.55)
+                } else if isMatched {
                     fillColor = .white
                     strokeColor = Color.green
                 } else if isCurrent {
@@ -674,13 +940,41 @@ public struct TutorialVisualizerView: View {
                 }
 
                 ctx.fill(barPath, with: .color(fillColor))
-                ctx.stroke(barPath, with: .color(strokeColor), lineWidth: (isCurrent || isNext) ? 1.3 : 0.6)
+
+                if smfNote.isDisabled {
+                    ctx.stroke(
+                        barPath,
+                        with: .color(strokeColor),
+                        style: StrokeStyle(lineWidth: isSelected ? 1.8 : 1.0, dash: [3, 2])
+                    )
+                    // Diagonal mute slash across disabled bar
+                    var slash = Path()
+                    slash.move(to: CGPoint(x: x + 2, y: y + barH - 1.5))
+                    slash.addLine(to: CGPoint(x: x + barW - 2, y: y + 1.5))
+                    ctx.stroke(slash, with: .color(Color.red.opacity(0.75)), lineWidth: 1.0)
+                } else {
+                    ctx.stroke(
+                        barPath,
+                        with: .color(strokeColor),
+                        lineWidth: isSelected ? 1.8 : ((isCurrent || isNext) ? 1.3 : 0.6)
+                    )
+                }
+
+                // Right-edge resize handle indicator on selected notes in Edit Mode
+                if isSelected && barW >= 14 {
+                    let handleRect = CGRect(x: x + barW - 4.0, y: y + 1.5, width: 2.5, height: max(2, barH - 3.0))
+                    ctx.fill(Path(roundedRect: handleRect, cornerRadius: 1), with: .color(.white.opacity(0.95)))
+                }
 
                 // Note label inside bar when readable
                 if barH >= 7.5 && barW >= 24 {
                     let lbl = Text(NoteName.formatMIDINote(midiNote))
-                        .font(.system(size: min(9, barH - 1.5), weight: (isCurrent || isNext) ? .bold : .medium, design: .monospaced))
-                        .foregroundColor((isCurrent || isMatched || isNext) ? .black : .white.opacity(0.9))
+                        .font(.system(size: min(9, barH - 1.5), weight: (isSelected || isCurrent || isNext) ? .bold : .medium, design: .monospaced))
+                        .foregroundColor(
+                            smfNote.isDisabled
+                                ? Color.red.opacity(0.85)
+                                : ((isSelected || isCurrent || isMatched || isNext) ? .black : .white.opacity(0.9))
+                        )
                     ctx.draw(lbl, at: CGPoint(x: x + 4, y: y + barH * 0.5), anchor: .leading)
                 }
             }
@@ -700,7 +994,6 @@ public struct TutorialVisualizerView: View {
                 .shadow(color: headColor.opacity(0.8), radius: 4)
                 .offset(x: px - 1, y: 0)
 
-            // Playhead top cap triangle
             Path { p in
                 p.move(to: CGPoint(x: px - 6, y: 0))
                 p.addLine(to: CGPoint(x: px + 6, y: 0))

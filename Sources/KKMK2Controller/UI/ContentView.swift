@@ -25,6 +25,12 @@ public struct ContentView: View {
                 TutorialVisualizerView(engine: tutorialEngine)
                     .padding(.horizontal, 16)
                     .padding(.top, 10)
+
+                if tutorialEngine.isEditMode && tutorialEngine.hasSong {
+                    tutorialEditToolbar
+                        .padding(.horizontal, 16)
+                        .padding(.top, 6)
+                }
             }
 
             keyboardSection
@@ -251,7 +257,9 @@ public struct ContentView: View {
 
             HStack {
                 Text(isTutorial
-                     ? "Clicca sullo spartito o sul piano roll per selezionare il punto • Clicca/trascina i tasti (Shift+clic per accordi)"
+                     ? (tutorialEngine.isEditMode
+                        ? "EDIT MODE: Clicca/trascina note sul Piano Roll (sposta altezza e tempo) • Bordo destro = durata • Option+clic = disabilita • Doppio clic = aggiungi nota"
+                        : "Clicca sullo spartito o sul piano roll per selezionare il punto • Clicca/trascina i tasti (Shift+clic per accordi)")
                      : "Click or drag keys to audition • Shift-click keys to latch chords")
                     .font(.system(size: 10))
                     .foregroundColor(.secondary)
@@ -438,8 +446,8 @@ public struct ContentView: View {
         let engine = tutorialEngine
 
         return VStack(alignment: .leading, spacing: 10) {
-            // Row 1: Practice Mode + Transport Bar + Manual Position Scrubber
-            HStack(spacing: 12) {
+            // Row 1: Practice Mode + Edit Mode Toggle + Transport Bar + Manual Position Scrubber
+            HStack(spacing: 10) {
                 Picker("Pratica", selection: $tutorialEngine.practiceMode) {
                     ForEach(TutorialPracticeMode.allCases) { mode in
                         Text(mode.rawValue).tag(mode)
@@ -447,7 +455,17 @@ public struct ContentView: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .frame(width: 215)
+                .frame(width: 205)
+
+                // Edit Mode Toggle
+                Toggle(isOn: $tutorialEngine.isEditMode) {
+                    Label(engine.hasUnsavedEdits ? "Edit •" : "Edit", systemImage: "pencil")
+                        .font(.system(size: 11, weight: .semibold))
+                }
+                .toggleStyle(.button)
+                .tint(engine.isEditMode ? .orange : .gray)
+                .disabled(!engine.hasSong)
+                .help("Attiva Edit Mode (⌘E) per disabilitare, spostare, modificare o eliminare note dal file MIDI")
 
                 // Transport Controls
                 HStack(spacing: 6) {
@@ -666,6 +684,16 @@ public struct ContentView: View {
                         .frame(width: 34, alignment: .trailing)
                 }
 
+                Button {
+                    engine.saveEditedMIDIFile()
+                } label: {
+                    Label("Esporta .mid…", systemImage: "square.and.arrow.down")
+                }
+                .controlSize(.small)
+                .tint(engine.hasUnsavedEdits ? .orange : .gray)
+                .disabled(!engine.hasSong)
+                .help("Salva il file MIDI modificato (escludendo le note disabilitate)")
+
                 Spacer()
 
                 Toggle("Prossima (Ciano)", isOn: $tutorialEngine.showNextStepPreview)
@@ -679,6 +707,175 @@ public struct ContentView: View {
                     .foregroundColor(.red)
             }
         }
+    }
+
+    // MARK: - Interactive MIDI Edit Mode Toolbar
+
+    private var tutorialEditToolbar: some View {
+        let engine = tutorialEngine
+        let selected = engine.selectedNotes
+        let hasSelection = !selected.isEmpty
+        let allDisabled = hasSelection && selected.allSatisfy(\.isDisabled)
+
+        return VStack(spacing: 6) {
+            HStack(spacing: 8) {
+                // Status / Selection summary
+                HStack(spacing: 6) {
+                    Image(systemName: "pencil.circle.fill")
+                        .foregroundColor(.orange)
+                    if let first = selected.first, selected.count == 1 {
+                        Text("\(NoteName.formatMIDINote(first.note))")
+                            .font(.system(size: 11, weight: .bold, design: .monospaced))
+                            .foregroundColor(first.isDisabled ? .red : .orange)
+                        Text(String(format: "@ %.2fs • %dms • vel %d", first.startMs / 1000.0, Int(first.durationMs), first.velocity))
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundColor(.secondary)
+                        if first.isDisabled {
+                            Text("DISABILITATA")
+                                .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 1)
+                                .background(Color.red.opacity(0.25))
+                                .foregroundColor(.red)
+                                .clipShape(RoundedRectangle(cornerRadius: 3))
+                        }
+                    } else if selected.count > 1 {
+                        Text("\(selected.count) note selezionate")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundColor(.orange)
+                    } else {
+                        Text("Seleziona una nota sul Piano Roll o Spartito")
+                            .font(.system(size: 11))
+                            .foregroundColor(.secondary)
+                    }
+                }
+
+                Spacer()
+
+                // Disable / Enable & Delete
+                Button {
+                    engine.toggleDisableSelectedNotes()
+                } label: {
+                    Label(allDisabled ? "Riabilita" : "Disabilita", systemImage: allDisabled ? "eye.fill" : "eye.slash.fill")
+                }
+                .controlSize(.small)
+                .disabled(!hasSelection)
+                .help("Disabilita o riabilita le note selezionate senza eliminarle (⌘M)")
+
+                Button(role: .destructive) {
+                    engine.deleteSelectedNotes()
+                } label: {
+                    Label("Elimina", systemImage: "trash")
+                }
+                .controlSize(.small)
+                .tint(.red)
+                .disabled(!hasSelection)
+                .help("Elimina le note selezionate (⌘⌫)")
+
+                Divider().frame(height: 16)
+
+                // Pitch controls
+                HStack(spacing: 3) {
+                    Text("Nota:")
+                        .font(.system(size: 10))
+                        .foregroundColor(.secondary)
+                    Button("-8va") { engine.nudgeSelectedPitch(-12) }.controlSize(.small).disabled(!hasSelection)
+                    Button("−") { engine.nudgeSelectedPitch(-1) }.controlSize(.small).disabled(!hasSelection)
+                    Button("+") { engine.nudgeSelectedPitch(1) }.controlSize(.small).disabled(!hasSelection)
+                    Button("+8va") { engine.nudgeSelectedPitch(12) }.controlSize(.small).disabled(!hasSelection)
+                }
+
+                Divider().frame(height: 16)
+
+                // Time & Duration nudges
+                HStack(spacing: 3) {
+                    Text("Pos:")
+                        .font(.system(size: 10))
+                        .foregroundColor(.secondary)
+                    Button("◀") { engine.nudgeSelectedTime(deltaMs: -25) }.controlSize(.small).disabled(!hasSelection)
+                    Button("▶") { engine.nudgeSelectedTime(deltaMs: 25) }.controlSize(.small).disabled(!hasSelection)
+                }
+
+                HStack(spacing: 3) {
+                    Text("Dur:")
+                        .font(.system(size: 10))
+                        .foregroundColor(.secondary)
+                    Button("−") { engine.nudgeSelectedDuration(deltaMs: -50) }.controlSize(.small).disabled(!hasSelection)
+                    Button("+") { engine.nudgeSelectedDuration(deltaMs: 50) }.controlSize(.small).disabled(!hasSelection)
+                }
+
+                HStack(spacing: 3) {
+                    Text("Vel:")
+                        .font(.system(size: 10))
+                        .foregroundColor(.secondary)
+                    Button("−") {
+                        let cur = Int(selected.first?.velocity ?? 90)
+                        engine.setSelectedVelocity(UInt8(max(1, cur - 10)))
+                    }.controlSize(.small).disabled(!hasSelection)
+                    Button("+") {
+                        let cur = Int(selected.first?.velocity ?? 90)
+                        engine.setSelectedVelocity(UInt8(min(127, cur + 10)))
+                    }.controlSize(.small).disabled(!hasSelection)
+                }
+
+                Divider().frame(height: 16)
+
+                // Add note at playhead + Restore all disabled + Undo / Redo + Save
+                Button {
+                    let pitch: UInt8 = selected.first?.note ?? 60
+                    engine.addNote(pitch: pitch, startMs: engine.playheadMs)
+                } label: {
+                    Label("+ Nota", systemImage: "plus")
+                }
+                .controlSize(.small)
+                .help("Aggiunge una nota alla posizione del playhead (oppure doppio clic sul Piano Roll)")
+
+                if engine.disabledNotesCount > 0 {
+                    Button("Riabilita tutte (\(engine.disabledNotesCount))") {
+                        engine.enableAllDisabledNotes()
+                    }
+                    .controlSize(.small)
+                }
+
+                HStack(spacing: 3) {
+                    Button {
+                        engine.undo()
+                    } label: {
+                        Image(systemName: "arrow.uturn.backward")
+                    }
+                    .controlSize(.small)
+                    .disabled(!engine.canUndo)
+                    .help("Annulla (⌘Z)")
+
+                    Button {
+                        engine.redo()
+                    } label: {
+                        Image(systemName: "arrow.uturn.forward")
+                    }
+                    .controlSize(.small)
+                    .disabled(!engine.canRedo)
+                    .help("Ripristina (⇧⌘Z)")
+                }
+
+                Button {
+                    engine.saveEditedMIDIFile()
+                } label: {
+                    Label("Salva", systemImage: "square.and.arrow.down.fill")
+                }
+                .controlSize(.small)
+                .buttonStyle(.borderedProminent)
+                .tint(.orange)
+                .help("Esporta file MIDI modificato (⌘S)")
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(Color.orange.opacity(0.11))
+        .clipShape(RoundedRectangle(cornerRadius: 7))
+        .overlay(
+            RoundedRectangle(cornerRadius: 7)
+                .stroke(Color.orange.opacity(0.35), lineWidth: 1)
+        )
     }
 }
 

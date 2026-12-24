@@ -11,17 +11,46 @@ public struct SMFNoteEvent: Equatable, Sendable {
     public let channel: UInt8
 }
 
-/// Paired MIDI note with start/end timestamps and musical beat duration (for Piano Roll, Sheet Music, and Playback).
+/// Paired MIDI note with start/end timestamps, musical beat duration, track ownership, and disabled state
+/// (for Piano Roll, Sheet Music, Playback, and interactive Edit Mode).
 public struct SMFNote: Identifiable, Equatable, Sendable {
     public let id: Int
-    public let note: UInt8
-    public let velocity: UInt8
-    public let channel: UInt8
-    public let startTick: UInt64
-    public let endTick: UInt64
-    public let startMs: Double
-    public let endMs: Double
-    public let durationBeats: Double
+    public var trackID: Int
+    public var note: UInt8
+    public var velocity: UInt8
+    public var channel: UInt8
+    public var startTick: UInt64
+    public var endTick: UInt64
+    public var startMs: Double
+    public var endMs: Double
+    public var durationBeats: Double
+    public var isDisabled: Bool
+
+    public init(
+        id: Int,
+        trackID: Int = 0,
+        note: UInt8,
+        velocity: UInt8,
+        channel: UInt8 = 0,
+        startTick: UInt64 = 0,
+        endTick: UInt64 = 480,
+        startMs: Double,
+        endMs: Double,
+        durationBeats: Double = 1.0,
+        isDisabled: Bool = false
+    ) {
+        self.id = id
+        self.trackID = trackID
+        self.note = note
+        self.velocity = velocity
+        self.channel = channel
+        self.startTick = startTick
+        self.endTick = endTick
+        self.startMs = startMs
+        self.endMs = endMs
+        self.durationBeats = durationBeats
+        self.isDisabled = isDisabled
+    }
 
     public var durationMs: Double {
         max(30.0, endMs - startMs)
@@ -36,12 +65,16 @@ public struct SMFNote: Identifiable, Equatable, Sendable {
 
 public struct SMFTrack: Identifiable, Equatable, Sendable {
     public let id: Int
-    public let name: String
+    public var name: String
     public let events: [SMFNoteEvent]
-    public let notes: [SMFNote]
+    public var notes: [SMFNote]
 
     public var noteOnCount: Int {
         notes.count
+    }
+
+    public var activeNoteCount: Int {
+        notes.reduce(0) { $0 + ($1.isDisabled ? 0 : 1) }
     }
 }
 
@@ -51,7 +84,7 @@ public struct SMFFile: Equatable, Sendable {
     public let numerator: Int
     public let denominator: Int
     public let defaultQuarterNoteMs: Double
-    public let tracks: [SMFTrack]
+    public var tracks: [SMFTrack]
 
     /// All tracks that contain at least one Note-On event.
     public var playableTracks: [SMFTrack] {
@@ -71,31 +104,15 @@ public struct SMFFile: Equatable, Sendable {
             }
     }
 
-    /// Merged paired notes across all tracks, sorted by start time and pitch.
+    /// Merged paired notes across all tracks, sorted by start time and pitch, preserving stable note IDs.
     public var mergedNotes: [SMFNote] {
-        var combined = tracks
+        tracks
             .flatMap { $0.notes }
             .sorted { lhs, rhs in
                 if lhs.startMs != rhs.startMs { return lhs.startMs < rhs.startMs }
                 if lhs.startTick != rhs.startTick { return lhs.startTick < rhs.startTick }
                 return lhs.note < rhs.note
             }
-        // Reassign unique sequential IDs across merged tracks
-        for i in 0..<combined.count {
-            let n = combined[i]
-            combined[i] = SMFNote(
-                id: i,
-                note: n.note,
-                velocity: n.velocity,
-                channel: n.channel,
-                startTick: n.startTick,
-                endTick: n.endTick,
-                startMs: n.startMs,
-                endMs: n.endMs,
-                durationBeats: n.durationBeats
-            )
-        }
-        return combined
     }
 
     public var measureDurationMs: Double {
@@ -241,6 +258,7 @@ public enum SMFParser {
 
         var tracks: [SMFTrack] = []
         tracks.reserveCapacity(rawTracks.count)
+        var nextGlobalNoteID = 0
 
         for (index, raw) in rawTracks.enumerated() {
             let name: String
@@ -263,6 +281,8 @@ public enum SMFParser {
 
             let pairedNotes = pairNoteEvents(
                 timedEvents,
+                trackID: index,
+                startingID: &nextGlobalNoteID,
                 ppqn: ppqnOut,
                 defaultQuarterMs: defaultQuarterMs
             )
@@ -284,6 +304,8 @@ public enum SMFParser {
 
     private static func pairNoteEvents(
         _ events: [SMFNoteEvent],
+        trackID: Int,
+        startingID: inout Int,
         ppqn: UInt16?,
         defaultQuarterMs: Double
     ) -> [SMFNote] {
@@ -311,7 +333,8 @@ public enum SMFParser {
                         beats = max(0.125, (endMs - start.timestampMs) / max(100.0, defaultQuarterMs))
                     }
                     completed.append(SMFNote(
-                        id: completed.count,
+                        id: 0,
+                        trackID: trackID,
                         note: start.note,
                         velocity: start.velocity,
                         channel: start.channel,
@@ -319,7 +342,8 @@ public enum SMFParser {
                         endTick: endTick,
                         startMs: start.timestampMs,
                         endMs: endMs,
-                        durationBeats: beats
+                        durationBeats: beats,
+                        isDisabled: false
                     ))
                 }
             }
@@ -331,7 +355,8 @@ public enum SMFParser {
                 let fallbackEndMs = start.timestampMs + defaultQuarterMs
                 let fallbackEndTick = start.tick + UInt64(ppqn ?? 480)
                 completed.append(SMFNote(
-                    id: completed.count,
+                    id: 0,
+                    trackID: trackID,
                     note: start.note,
                     velocity: start.velocity,
                     channel: start.channel,
@@ -339,7 +364,8 @@ public enum SMFParser {
                     endTick: fallbackEndTick,
                     startMs: start.timestampMs,
                     endMs: fallbackEndMs,
-                    durationBeats: 1.0
+                    durationBeats: 1.0,
+                    isDisabled: false
                 ))
             }
         }
@@ -350,9 +376,11 @@ public enum SMFParser {
             return lhs.note < rhs.note
         }
 
-        return completed.enumerated().map { idx, n in
-            SMFNote(
-                id: idx,
+        return completed.map { n in
+            defer { startingID += 1 }
+            return SMFNote(
+                id: startingID,
+                trackID: trackID,
                 note: n.note,
                 velocity: n.velocity,
                 channel: n.channel,
@@ -360,7 +388,8 @@ public enum SMFParser {
                 endTick: n.endTick,
                 startMs: n.startMs,
                 endMs: n.endMs,
-                durationBeats: n.durationBeats
+                durationBeats: n.durationBeats,
+                isDisabled: n.isDisabled
             )
         }
     }
@@ -709,6 +738,122 @@ public enum SMFParser {
 
         out.append(contentsOf: buildTrack(name: "Right Hand (Treble)", tempoUSPQ: 600_000, chords: rhChords))
         out.append(contentsOf: buildTrack(name: "Left Hand (Bass)", tempoUSPQ: nil, chords: lhNotes))
+        return Data(out)
+    }
+}
+
+// MARK: - Native Standard MIDI File (Type 1) Binary Writer
+
+public enum SMFWriter {
+
+    /// Encodes an edited `SMFFile` into a Standard MIDI File (Type 1) binary buffer.
+    /// Disabled notes are omitted by default so the exported `.mid` reflects the cleaned performance.
+    public static func encode(file: SMFFile, excludeDisabled: Bool = true) -> Data {
+        let ppqn: UInt16 = file.ticksPerQuarterNote ?? 480
+        let quarterMs = max(100.0, file.defaultQuarterNoteMs)
+        let uspq = UInt32(max(100_000, min(2_000_000, (quarterMs * 1000.0).rounded())))
+        let msToTicks = Double(ppqn) / quarterMs
+
+        func encodeVLQ(_ value: UInt64) -> [UInt8] {
+            var buffer: [UInt8] = [UInt8(value & 0x7F)]
+            var v = value >> 7
+            while v > 0 {
+                buffer.insert(UInt8((v & 0x7F) | 0x80), at: 0)
+                v >>= 7
+            }
+            return buffer
+        }
+
+        func appendUInt16BE(_ out: inout [UInt8], _ val: UInt16) {
+            out.append(UInt8((val >> 8) & 0xFF))
+            out.append(UInt8(val & 0xFF))
+        }
+
+        func appendUInt32BE(_ out: inout [UInt8], _ val: UInt32) {
+            out.append(UInt8((val >> 24) & 0xFF))
+            out.append(UInt8((val >> 16) & 0xFF))
+            out.append(UInt8((val >> 8) & 0xFF))
+            out.append(UInt8(val & 0xFF))
+        }
+
+        let exportTracks = file.tracks.filter { track in
+            let notes = excludeDisabled ? track.notes.filter { !$0.isDisabled } : track.notes
+            return !notes.isEmpty
+        }
+
+        let tracksToWrite = exportTracks.isEmpty ? file.tracks : exportTracks
+
+        var out: [UInt8] = [0x4D, 0x54, 0x68, 0x64] // 'MThd'
+        appendUInt32BE(&out, 6)
+        appendUInt16BE(&out, 1) // SMF Type 1
+        appendUInt16BE(&out, UInt16(tracksToWrite.count))
+        appendUInt16BE(&out, ppqn)
+
+        for (idx, track) in tracksToWrite.enumerated() {
+            var body: [UInt8] = []
+
+            // Track name meta event
+            let nameBytes = Array(track.name.utf8)
+            body.append(contentsOf: [0x00, 0xFF, 0x03])
+            body.append(contentsOf: encodeVLQ(UInt64(nameBytes.count)))
+            body.append(contentsOf: nameBytes)
+
+            // Write time signature & tempo in Track 0
+            if idx == 0 {
+                let denomPow = UInt8(max(0, min(6, Int(log2(Double(max(1, file.denominator))).rounded()))))
+                body.append(contentsOf: [0x00, 0xFF, 0x58, 0x04, UInt8(max(1, min(32, file.numerator))), denomPow, 0x18, 0x08])
+                body.append(contentsOf: [
+                    0x00, 0xFF, 0x51, 0x03,
+                    UInt8((uspq >> 16) & 0xFF),
+                    UInt8((uspq >> 8) & 0xFF),
+                    UInt8(uspq & 0xFF)
+                ])
+            }
+
+            let notes = excludeDisabled ? track.notes.filter { !$0.isDisabled } : track.notes
+
+            struct TimedMsg {
+                let tick: UInt64
+                let isNoteOn: Bool
+                let channel: UInt8
+                let note: UInt8
+                let velocity: UInt8
+            }
+
+            var msgs: [TimedMsg] = []
+            msgs.reserveCapacity(notes.count * 2)
+            for n in notes {
+                let sTick = UInt64(max(0.0, (n.startMs * msToTicks).rounded()))
+                let eTick = max(sTick + 1, UInt64(max(0.0, (n.endMs * msToTicks).rounded())))
+                msgs.append(TimedMsg(tick: sTick, isNoteOn: true, channel: n.channel & 0x0F, note: n.note & 0x7F, velocity: max(1, n.velocity & 0x7F)))
+                msgs.append(TimedMsg(tick: eTick, isNoteOn: false, channel: n.channel & 0x0F, note: n.note & 0x7F, velocity: 0))
+            }
+
+            // Sort by tick; Note-Off before Note-On on identical ticks to avoid overlapping same-pitch cuts
+            msgs.sort { lhs, rhs in
+                if lhs.tick != rhs.tick { return lhs.tick < rhs.tick }
+                if lhs.isNoteOn != rhs.isNoteOn { return !lhs.isNoteOn }
+                return lhs.note < rhs.note
+            }
+
+            var prevTick: UInt64 = 0
+            for m in msgs {
+                let delta = m.tick >= prevTick ? (m.tick - prevTick) : 0
+                prevTick = m.tick
+                body.append(contentsOf: encodeVLQ(delta))
+                let status: UInt8 = (m.isNoteOn ? 0x90 : 0x80) | m.channel
+                body.append(contentsOf: [status, m.note, m.velocity])
+            }
+
+            // End of Track
+            body.append(contentsOf: [0x00, 0xFF, 0x2F, 0x00])
+
+            var chunk: [UInt8] = [0x4D, 0x54, 0x72, 0x6B] // 'MTrk'
+            appendUInt32BE(&chunk, UInt32(body.count))
+            chunk.append(contentsOf: body)
+            out.append(contentsOf: chunk)
+        }
+
         return Data(out)
     }
 }

@@ -122,6 +122,8 @@ public final class TutorialEngine: ObservableObject {
 
     // Parsed notes & step state machine
     @Published public private(set) var trackNotes: [SMFNote] = []
+    /// Active (non-disabled) notes used by Playback and Wait-Mode steps.
+    @Published public private(set) var activeTrackNotes: [SMFNote] = []
     /// Maps `SMFNote.id` -> `TutorialStep.index` for O(1) highlight lookup in Sheet Music & Piano Roll.
     @Published public private(set) var noteToStepIndex: [Int: Int] = [:]
     @Published public private(set) var steps: [TutorialStep] = []
@@ -130,6 +132,32 @@ public final class TutorialEngine: ObservableObject {
     @Published public private(set) var heldNotes: Set<UInt8> = []
     @Published public private(set) var isCompleted: Bool = false
     @Published public private(set) var loadError: String? = nil
+
+    // Interactive MIDI Edit Mode State
+    @Published public var isEditMode: Bool = false {
+        didSet {
+            guard oldValue != isEditMode else { return }
+            if isEditMode && isPlaying {
+                pause()
+            }
+            if !isEditMode {
+                selectedNoteIDs.removeAll()
+            }
+            onVisualStateChanged?()
+        }
+    }
+    @Published public var selectedNoteIDs: Set<Int> = []
+    @Published public private(set) var canUndo: Bool = false
+    @Published public private(set) var canRedo: Bool = false
+    @Published public private(set) var hasUnsavedEdits: Bool = false
+    @Published public private(set) var disabledNotesCount: Int = 0
+    @Published public private(set) var lastEditStatus: String? = nil
+
+    // Undo / Redo snapshots of `song.tracks`
+    private var undoStack: [[SMFTrack]] = []
+    private var redoStack: [[SMFTrack]] = []
+    private let maxUndoDepth: Int = 60
+    private var nextAllocatedNoteID: Int = 100_000
 
     // Callbacks wired by AppCoordinator
     public var onVisualStateChanged: (() -> Void)?
@@ -154,7 +182,20 @@ public final class TutorialEngine: ObservableObject {
     // MARK: - Computed Helpers
 
     public var hasSong: Bool {
+        !trackNotes.isEmpty
+    }
+
+    public var hasPlayableSteps: Bool {
         !steps.isEmpty
+    }
+
+    public var selectedNotes: [SMFNote] {
+        guard !selectedNoteIDs.isEmpty else { return [] }
+        return trackNotes.filter { selectedNoteIDs.contains($0.id) }
+    }
+
+    public var primarySelectedNote: SMFNote? {
+        selectedNotes.first
     }
 
     public var currentStep: TutorialStep? {
@@ -246,23 +287,22 @@ public final class TutorialEngine: ObservableObject {
     private func applyParsedSong(_ parsed: SMFFile, fileName: String) {
         stopPlaybackInternal(resetPosition: true)
         loadError = nil
+        lastEditStatus = nil
+        undoStack.removeAll()
+        redoStack.removeAll()
+        canUndo = false
+        canRedo = false
+        hasUnsavedEdits = false
+        selectedNoteIDs.removeAll()
+
+        let maxID = parsed.tracks.flatMap(\.notes).map(\.id).max() ?? 0
+        nextAllocatedNoteID = maxID + 1
+
         song = parsed
         loadedFileName = fileName
+        refreshTrackOptions()
 
         let playable = parsed.playableTracks
-        var options: [TutorialTrackOption] = []
-        let totalNotes = parsed.mergedNotes.count
-        options.append(TutorialTrackOption(id: -1, label: "All Tracks (Merged)", noteCount: totalNotes))
-
-        for track in playable {
-            options.append(TutorialTrackOption(
-                id: track.id,
-                label: "\(track.name) (\(track.noteOnCount) notes)",
-                noteCount: track.noteOnCount
-            ))
-        }
-        trackOptions = options
-
         // Default to All Tracks when both hands exist so Grand Staff shows Treble + Bass together!
         if playable.count > 1 {
             selectedTrackID = -1
@@ -274,16 +314,40 @@ public final class TutorialEngine: ObservableObject {
         rebuildSteps(resetProgress: true)
     }
 
+    private func refreshTrackOptions() {
+        guard let song else {
+            trackOptions = []
+            return
+        }
+        let playable = song.playableTracks
+        var options: [TutorialTrackOption] = []
+        let totalNotes = song.mergedNotes.count
+        options.append(TutorialTrackOption(id: -1, label: "All Tracks (Merged)", noteCount: totalNotes))
+
+        for track in playable {
+            let disabledInTrack = track.notes.count - track.activeNoteCount
+            let suffix = disabledInTrack > 0 ? " (\(track.activeNoteCount)/\(track.noteOnCount))" : " (\(track.noteOnCount) notes)"
+            options.append(TutorialTrackOption(
+                id: track.id,
+                label: "\(track.name)\(suffix)",
+                noteCount: track.noteOnCount
+            ))
+        }
+        trackOptions = options
+    }
+
     // MARK: - Step Grouping (Chord Tolerance)
 
     private func rebuildSteps(resetProgress: Bool) {
         guard let song else {
             trackNotes = []
+            activeTrackNotes = []
             noteToStepIndex = [:]
             steps = []
             currentStepIndex = 0
             playheadMs = 0
             totalDurationMs = 0
+            disabledNotesCount = 0
             matchedNotes.removeAll()
             isCompleted = false
             onVisualStateChanged?()
@@ -294,15 +358,25 @@ public final class TutorialEngine: ObservableObject {
         if selectedTrackID == -1 {
             notes = song.mergedNotes
         } else if let track = song.tracks.first(where: { $0.id == selectedTrackID }) {
-            notes = track.notes
+            notes = track.notes.sorted { lhs, rhs in
+                if lhs.startMs != rhs.startMs { return lhs.startMs < rhs.startMs }
+                return lhs.note < rhs.note
+            }
         } else {
             notes = []
         }
 
+        let active = notes.filter { !$0.isDisabled }
         trackNotes = notes
+        activeTrackNotes = active
+        disabledNotesCount = notes.count - active.count
         totalDurationMs = notes.map(\.endMs).max() ?? 0.0
 
-        let (grouped, idMap) = Self.groupIntoSteps(notes: notes, chordToleranceMs: chordToleranceMs)
+        // Prune selection of any deleted note IDs
+        let validIDs = Set(notes.map(\.id))
+        selectedNoteIDs = selectedNoteIDs.intersection(validIDs)
+
+        let (grouped, idMap) = Self.groupIntoSteps(notes: active, chordToleranceMs: chordToleranceMs)
         steps = grouped
         noteToStepIndex = idMap
 
@@ -312,10 +386,13 @@ public final class TutorialEngine: ObservableObject {
             isCompleted = false
         } else {
             currentStepIndex = min(currentStepIndex, max(0, grouped.count - 1))
-            playheadMs = grouped[currentStepIndex].timestampMs
+            if !isPlaying {
+                playheadMs = grouped[currentStepIndex].timestampMs
+            }
             isCompleted = false
         }
         matchedNotes.removeAll()
+        refreshTrackOptions()
         onVisualStateChanged?()
     }
 
@@ -384,7 +461,10 @@ public final class TutorialEngine: ObservableObject {
     }
 
     public func play() {
-        guard hasSong else { return }
+        guard hasPlayableSteps else { return }
+        if isEditMode {
+            isEditMode = false
+        }
         if practiceMode != .playback {
             practiceMode = .playback
         }
@@ -395,8 +475,8 @@ public final class TutorialEngine: ObservableObject {
         }
 
         releaseAllPlaybackNotes()
-        // Position trigger index at first note with startMs >= playheadMs
-        nextNoteTriggerIndex = trackNotes.firstIndex(where: { $0.startMs >= playheadMs - 0.5 }) ?? trackNotes.count
+        // Position trigger index at first active (non-disabled) note with startMs >= playheadMs
+        nextNoteTriggerIndex = activeTrackNotes.firstIndex(where: { $0.startMs >= playheadMs - 0.5 }) ?? activeTrackNotes.count
         isFirstPlaybackFrame = true
         lastTickTimestamp = CFAbsoluteTimeGetCurrent()
         isPlaying = true
@@ -475,7 +555,7 @@ public final class TutorialEngine: ObservableObject {
         matchedNotes.removeAll()
 
         if wasPlaying {
-            nextNoteTriggerIndex = trackNotes.firstIndex(where: { $0.startMs >= playheadMs - 0.5 }) ?? trackNotes.count
+            nextNoteTriggerIndex = activeTrackNotes.firstIndex(where: { $0.startMs >= playheadMs - 0.5 }) ?? activeTrackNotes.count
             isFirstPlaybackFrame = true
             lastTickTimestamp = CFAbsoluteTimeGetCurrent()
         }
@@ -541,8 +621,8 @@ public final class TutorialEngine: ObservableObject {
         let lowerBound = isFirstPlaybackFrame ? (prevMs - 0.5) : prevMs
         isFirstPlaybackFrame = false
 
-        while nextNoteTriggerIndex < trackNotes.count {
-            let n = trackNotes[nextNoteTriggerIndex]
+        while nextNoteTriggerIndex < activeTrackNotes.count {
+            let n = activeTrackNotes[nextNoteTriggerIndex]
             if n.startMs > newMs {
                 break
             }
@@ -692,6 +772,316 @@ public final class TutorialEngine: ObservableObject {
             }
         }
 
+        if isEditMode && !selectedNoteIDs.isEmpty {
+            // Highlight currently selected notes in Edit Mode on the Light Guide (Bright Orange)
+            for note in selectedNotes {
+                if let transposed = note.transposed(octaveOffset: transposeOctaves), range.contains(transposed) {
+                    map[transposed] = KKLEDState(
+                        color: note.isDisabled ? .red : .orange,
+                        brightness: note.isDisabled ? .dim : .bright
+                    )
+                }
+            }
+        }
+
         return map
+    }
+
+    // MARK: - Interactive MIDI Edit Mode Operations
+
+    public func selectNote(_ id: Int, additive: Bool = false) {
+        if additive {
+            if selectedNoteIDs.contains(id) {
+                selectedNoteIDs.remove(id)
+            } else {
+                selectedNoteIDs.insert(id)
+            }
+        } else {
+            selectedNoteIDs = [id]
+        }
+        onVisualStateChanged?()
+    }
+
+    public func clearSelection() {
+        guard !selectedNoteIDs.isEmpty else { return }
+        selectedNoteIDs.removeAll()
+        onVisualStateChanged?()
+    }
+
+    /// Captures an Undo snapshot before a continuous drag/resize gesture so the whole gesture is 1 undo step.
+    public func beginInteractiveEdit() {
+        pushUndoSnapshot()
+    }
+
+    private func pushUndoSnapshot() {
+        guard let song else { return }
+        undoStack.append(song.tracks)
+        if undoStack.count > maxUndoDepth {
+            undoStack.removeFirst()
+        }
+        redoStack.removeAll()
+        canUndo = !undoStack.isEmpty
+        canRedo = false
+    }
+
+    public func undo() {
+        guard var currentSong = song, let previousTracks = undoStack.popLast() else { return }
+        redoStack.append(currentSong.tracks)
+        currentSong.tracks = previousTracks
+        song = currentSong
+        canUndo = !undoStack.isEmpty
+        canRedo = !redoStack.isEmpty
+        hasUnsavedEdits = true
+        lastEditStatus = "Annullato"
+        rebuildSteps(resetProgress: false)
+    }
+
+    public func redo() {
+        guard var currentSong = song, let nextTracks = redoStack.popLast() else { return }
+        undoStack.append(currentSong.tracks)
+        currentSong.tracks = nextTracks
+        song = currentSong
+        canUndo = !undoStack.isEmpty
+        canRedo = !redoStack.isEmpty
+        hasUnsavedEdits = true
+        lastEditStatus = "Ripristinato"
+        rebuildSteps(resetProgress: false)
+    }
+
+    private func mutateNotes(
+        matching ids: Set<Int>,
+        recordUndo: Bool,
+        status: String? = nil,
+        transform: (inout SMFNote, Double) -> Void
+    ) {
+        guard !ids.isEmpty, var currentSong = song else { return }
+        if recordUndo {
+            pushUndoSnapshot()
+        }
+        let quarterMs = max(100.0, currentSong.defaultQuarterNoteMs)
+        let ppqn = Double(currentSong.ticksPerQuarterNote ?? 480)
+        var changed = false
+
+        for tIdx in currentSong.tracks.indices {
+            var trackChanged = false
+            for nIdx in currentSong.tracks[tIdx].notes.indices {
+                if ids.contains(currentSong.tracks[tIdx].notes[nIdx].id) {
+                    var n = currentSong.tracks[tIdx].notes[nIdx]
+                    transform(&n, quarterMs)
+                    // Keep ticks & beats synchronized with edited ms
+                    n.startMs = max(0.0, n.startMs)
+                    n.endMs = max(n.startMs + 40.0, n.endMs)
+                    n.durationBeats = max(0.125, (n.endMs - n.startMs) / quarterMs)
+                    n.startTick = UInt64(max(0.0, (n.startMs / quarterMs * ppqn).rounded()))
+                    n.endTick = max(n.startTick + 1, UInt64(max(0.0, (n.endMs / quarterMs * ppqn).rounded())))
+                    currentSong.tracks[tIdx].notes[nIdx] = n
+                    trackChanged = true
+                    changed = true
+                }
+            }
+            if trackChanged {
+                currentSong.tracks[tIdx].notes.sort { lhs, rhs in
+                    if lhs.startMs != rhs.startMs { return lhs.startMs < rhs.startMs }
+                    return lhs.note < rhs.note
+                }
+            }
+        }
+
+        guard changed else { return }
+        song = currentSong
+        hasUnsavedEdits = true
+        if let status { lastEditStatus = status }
+        rebuildSteps(resetProgress: false)
+    }
+
+    public func toggleDisableNote(id: Int) {
+        toggleDisableNotes(ids: [id])
+    }
+
+    public func toggleDisableSelectedNotes() {
+        toggleDisableNotes(ids: selectedNoteIDs)
+    }
+
+    public func toggleDisableNotes(ids: Set<Int>) {
+        guard !ids.isEmpty else { return }
+        let targets = trackNotes.filter { ids.contains($0.id) }
+        guard !targets.isEmpty else { return }
+        // If any selected note is active, disable all selected; otherwise re-enable all selected
+        let shouldDisable = targets.contains { !$0.isDisabled }
+        mutateNotes(
+            matching: ids,
+            recordUndo: true,
+            status: shouldDisable ? "Disabilitate \(targets.count) note" : "Riabilitate \(targets.count) note"
+        ) { note, _ in
+            note.isDisabled = shouldDisable
+        }
+    }
+
+    public func enableAllDisabledNotes() {
+        let disabledIDs = Set(trackNotes.filter(\.isDisabled).map(\.id))
+        guard !disabledIDs.isEmpty else { return }
+        mutateNotes(matching: disabledIDs, recordUndo: true, status: "Tutte le note riabilitate") { note, _ in
+            note.isDisabled = false
+        }
+    }
+
+    public func deleteSelectedNotes() {
+        deleteNotes(ids: selectedNoteIDs)
+    }
+
+    public func deleteNotes(ids: Set<Int>) {
+        guard !ids.isEmpty, var currentSong = song else { return }
+        pushUndoSnapshot()
+        var removedCount = 0
+        for tIdx in currentSong.tracks.indices {
+            let before = currentSong.tracks[tIdx].notes.count
+            currentSong.tracks[tIdx].notes.removeAll { ids.contains($0.id) }
+            removedCount += before - currentSong.tracks[tIdx].notes.count
+        }
+        guard removedCount > 0 else { return }
+        song = currentSong
+        selectedNoteIDs.subtract(ids)
+        hasUnsavedEdits = true
+        lastEditStatus = "Eliminate \(removedCount) note"
+        rebuildSteps(resetProgress: false)
+    }
+
+    public func nudgeSelectedPitch(_ deltaSemitones: Int) {
+        guard !selectedNoteIDs.isEmpty else { return }
+        mutateNotes(matching: selectedNoteIDs, recordUndo: true, status: "Altezza \(deltaSemitones > 0 ? "+" : "")\(deltaSemitones) st") { note, _ in
+            let shifted = max(21, min(108, Int(note.note) + deltaSemitones))
+            note.note = UInt8(shifted)
+        }
+    }
+
+    public func nudgeSelectedTime(deltaMs: Double) {
+        guard !selectedNoteIDs.isEmpty else { return }
+        mutateNotes(matching: selectedNoteIDs, recordUndo: true, status: "Spostato \(deltaMs > 0 ? "+" : "")\(Int(deltaMs))ms") { note, _ in
+            let dur = note.durationMs
+            let newStart = max(0.0, note.startMs + deltaMs)
+            note.startMs = newStart
+            note.endMs = newStart + dur
+        }
+    }
+
+    public func nudgeSelectedDuration(deltaMs: Double) {
+        guard !selectedNoteIDs.isEmpty else { return }
+        mutateNotes(matching: selectedNoteIDs, recordUndo: true, status: "Durata \(deltaMs > 0 ? "+" : "")\(Int(deltaMs))ms") { note, _ in
+            let newDur = max(40.0, min(8000.0, note.durationMs + deltaMs))
+            note.endMs = note.startMs + newDur
+        }
+    }
+
+    public func setSelectedVelocity(_ velocity: UInt8) {
+        guard !selectedNoteIDs.isEmpty else { return }
+        let clamped = max(1, min(127, velocity))
+        mutateNotes(matching: selectedNoteIDs, recordUndo: true, status: "Velocity \(clamped)") { note, _ in
+            note.velocity = clamped
+        }
+    }
+
+    /// Used during live interactive Piano Roll drag / resize (undo snapshot recorded once on drag start).
+    public func applyLiveEdit(
+        snapshots: [Int: SMFNote],
+        deltaPitch: Int,
+        deltaStartMs: Double,
+        deltaDurationMs: Double
+    ) {
+        guard !snapshots.isEmpty else { return }
+        let ids = Set(snapshots.keys)
+        mutateNotes(matching: ids, recordUndo: false) { note, _ in
+            guard let orig = snapshots[note.id] else { return }
+            let newPitch = max(21, min(108, Int(orig.note) + deltaPitch))
+            let newStart = max(0.0, orig.startMs + deltaStartMs)
+            let newDur = max(40.0, min(10_000.0, orig.durationMs + deltaDurationMs))
+            note.note = UInt8(newPitch)
+            note.startMs = newStart
+            note.endMs = newStart + newDur
+        }
+    }
+
+    /// Adds a new note at the specified untransposed MIDI pitch and timestamp (ms).
+    public func addNote(pitch: UInt8, startMs: Double, durationMs: Double? = nil) {
+        guard var currentSong = song else { return }
+        pushUndoSnapshot()
+
+        let quarterMs = max(100.0, currentSong.defaultQuarterNoteMs)
+        let ppqn = Double(currentSong.ticksPerQuarterNote ?? 480)
+        let clampedPitch = max(21, min(108, pitch))
+        let dur = max(60.0, durationMs ?? quarterMs)
+        let clampedStart = max(0.0, startMs)
+        let endMs = clampedStart + dur
+
+        // Pick target track: active selected track, or Treble/Bass track based on pitch >= 60
+        let targetTrackIdx: Int
+        if selectedTrackID >= 0, let idx = currentSong.tracks.firstIndex(where: { $0.id == selectedTrackID }) {
+            targetTrackIdx = idx
+        } else if currentSong.playableTracks.count >= 2 {
+            // Prefer Treble for >= C4 and Bass for < C4
+            let trebleIdx = currentSong.tracks.firstIndex(where: { $0.name.lowercased().contains("right") || $0.name.lowercased().contains("treble") })
+            let bassIdx = currentSong.tracks.firstIndex(where: { $0.name.lowercased().contains("left") || $0.name.lowercased().contains("bass") })
+            if clampedPitch >= 60, let t = trebleIdx {
+                targetTrackIdx = t
+            } else if clampedPitch < 60, let b = bassIdx {
+                targetTrackIdx = b
+            } else {
+                targetTrackIdx = currentSong.tracks.firstIndex(where: { !$0.notes.isEmpty }) ?? 0
+            }
+        } else {
+            targetTrackIdx = currentSong.tracks.firstIndex(where: { !$0.notes.isEmpty }) ?? 0
+        }
+
+        guard currentSong.tracks.indices.contains(targetTrackIdx) else { return }
+        let newID = nextAllocatedNoteID
+        nextAllocatedNoteID += 1
+
+        let newNote = SMFNote(
+            id: newID,
+            trackID: currentSong.tracks[targetTrackIdx].id,
+            note: clampedPitch,
+            velocity: 92,
+            channel: 0,
+            startTick: UInt64(max(0.0, (clampedStart / quarterMs * ppqn).rounded())),
+            endTick: UInt64(max(1.0, (endMs / quarterMs * ppqn).rounded())),
+            startMs: clampedStart,
+            endMs: endMs,
+            durationBeats: max(0.125, dur / quarterMs),
+            isDisabled: false
+        )
+
+        currentSong.tracks[targetTrackIdx].notes.append(newNote)
+        currentSong.tracks[targetTrackIdx].notes.sort { lhs, rhs in
+            if lhs.startMs != rhs.startMs { return lhs.startMs < rhs.startMs }
+            return lhs.note < rhs.note
+        }
+
+        song = currentSong
+        selectedNoteIDs = [newID]
+        hasUnsavedEdits = true
+        lastEditStatus = "Aggiunta \(NoteName.formatMIDINote(clampedPitch))"
+        rebuildSteps(resetProgress: false)
+    }
+
+    public func saveEditedMIDIFile() {
+        guard let song else { return }
+        let panel = NSSavePanel()
+        panel.title = "Esporta file MIDI modificato"
+        panel.allowedContentTypes = [UTType.midi]
+        let baseName = (loadedFileName ?? "Edited.mid")
+            .replacingOccurrences(of: ".mid", with: "", options: .caseInsensitive)
+            .replacingOccurrences(of: ".midi", with: "", options: .caseInsensitive)
+        panel.nameFieldStringValue = "\(baseName)_edited.mid"
+
+        if panel.runModal() == .OK, let url = panel.url {
+            do {
+                let data = SMFWriter.encode(file: song, excludeDisabled: true)
+                try data.write(to: url, options: .atomic)
+                hasUnsavedEdits = false
+                loadedFileName = url.lastPathComponent
+                lastEditStatus = "Salvato: \(url.lastPathComponent)"
+            } catch {
+                loadError = "Errore salvataggio MIDI: \(error.localizedDescription)"
+            }
+        }
     }
 }
